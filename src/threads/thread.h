@@ -110,6 +110,10 @@ struct thread
     int next_fd;
     struct file *executable_file;
 #endif
+#ifdef VM
+    struct vm_space *vm;
+    void *user_esp;
+#endif
 
     /* Owned by thread.c. */
     unsigned magic;                     /* Detects stack overflow. */

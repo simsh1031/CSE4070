@@ -15,11 +15,17 @@
 #include "threads/thread.h"
 #include "userprog/pagedir.h"
 #include "userprog/process.h"
+#ifdef VM
+#include "vm/page.h"
+#endif
 
 static void syscall_handler (struct intr_frame *);
 static bool check_buffer (const void *, size_t, bool);
 static bool check_string (const char *);
 static void syscall_exit (int status) NO_RETURN;
+#ifdef VM
+static int syscall_io (struct file *, void *, unsigned, bool);
+#endif
 
 struct fd_entry
   {
@@ -48,6 +54,9 @@ syscall_handler (struct intr_frame *f)
   struct thread *cur = thread_current ();
   struct fd_entry *entry;
 
+#ifdef VM
+  cur->user_esp = f->esp;
+#endif
   if (!check_buffer (f->esp, sizeof number, false))
     goto invalid;
   memcpy (&number, f->esp, sizeof number);
@@ -70,6 +79,9 @@ syscall_handler (struct intr_frame *f)
       break;
     case SYS_CREATE:
     case SYS_SEEK:
+#ifdef VM
+    case SYS_MMAP:
+#endif
       argc = 2;
       break;
     case SYS_READ:
@@ -93,6 +105,12 @@ syscall_handler (struct intr_frame *f)
 
   switch (number)
     {
+#ifdef VM
+    case SYS_MMAP:
+      entry = find_fd ((int) args[0]);
+      f->eax = entry == NULL ? -1 : vm_mmap (entry->file, (void *) args[1]);
+      break;
+#endif
     case SYS_CREATE:
     case SYS_REMOVE:
     case SYS_OPEN:
@@ -186,17 +204,25 @@ syscall_handler (struct intr_frame *f)
         goto invalid;
       if (number == SYS_READ && (int) args[0] == 0)
         {
+#ifdef VM
+          f->eax = syscall_io (NULL, (void *) args[1], args[2], false);
+#else
           uint8_t *buffer = (uint8_t *) args[1];
           unsigned i;
           for (i = 0; i < args[2]; i++)
             buffer[i] = input_getc ();
           f->eax = args[2];
+#endif
         }
       else if (number == SYS_WRITE && (int) args[0] == 1)
         {
+#ifdef VM
+          f->eax = syscall_io (NULL, (void *) args[1], args[2], true);
+#else
           if (args[2] > 0)
             putbuf ((const char *) args[1], args[2]);
           f->eax = args[2];
+#endif
         }
       else
         {
@@ -204,19 +230,72 @@ syscall_handler (struct intr_frame *f)
           f->eax = -1;
           if (entry == NULL || args[2] > INT_MAX)
             break;
+#ifdef VM
+          f->eax = syscall_io (entry->file, (void *) args[1], args[2],
+                               number == SYS_WRITE);
+#else
           lock_acquire (&filesys_lock);
           f->eax = number == SYS_READ
                    ? file_read (entry->file, (void *) args[1], args[2])
                    : file_write (entry->file, (const void *) args[1], args[2]);
           lock_release (&filesys_lock);
+#endif
         }
       break;
     }
+#ifdef VM
+  cur->user_esp = NULL;
+#endif
   return;
 
  invalid:
   syscall_exit (-1);
 }
+
+#ifdef VM
+// 사용자 페이지 fault가 디스크나 콘솔 lock 안에서 발생하지 않게 한다.
+static int
+syscall_io (struct file *file, void *buffer, unsigned size, bool write)
+{
+  uint8_t bounce[512];
+  unsigned done = 0;
+
+  while (done < size)
+    {
+      unsigned chunk = size - done < sizeof bounce
+                       ? size - done : sizeof bounce;
+      int count;
+
+      if (write)
+        memcpy (bounce, (uint8_t *) buffer + done, chunk);
+      if (file != NULL)
+        {
+          lock_acquire (&filesys_lock);
+          count = write ? file_write (file, bounce, chunk)
+                        : file_read (file, bounce, chunk);
+          lock_release (&filesys_lock);
+        }
+      else
+        {
+          unsigned i;
+          if (write)
+            putbuf ((const char *) bounce, chunk);
+          else
+            for (i = 0; i < chunk; i++)
+              bounce[i] = input_getc ();
+          count = chunk;
+        }
+      if (count <= 0)
+        break;
+      if (!write)
+        memcpy ((uint8_t *) buffer + done, bounce, count);
+      done += count;
+      if ((unsigned) count < chunk)
+        break;
+    }
+  return done;
+}
+#endif
 
 // FD 목록은 현재 프로세스만 접근하므로 FS lock 없이 조회함
 static struct fd_entry *
@@ -268,7 +347,9 @@ check_buffer (const void *buffer, size_t size, bool write)
 {
   uint32_t *pd = thread_current ()->pagedir;
   uintptr_t addr = (uintptr_t) buffer;
+#ifndef VM
   uint32_t flags = PTE_P | PTE_U | (write ? PTE_W : 0);
+#endif
 
   if (size == 0)
     return true;
@@ -279,16 +360,21 @@ check_buffer (const void *buffer, size_t size, bool write)
   while (size > 0)
     {
       const void *page = (const void *) addr;
-      uint32_t pde = pd[pd_no (page)];
-      uint32_t *pt;
       size_t chunk = PGSIZE - pg_ofs (page);
 
+#ifdef VM
+      if (!vm_fault (page, write, thread_current ()->user_esp))
+        return false;
+#else
+      uint32_t pde = pd[pd_no (page)];
+      uint32_t *pt;
       if ((pde & flags) != flags)
         return false;
       pt = pde_get_pt (pde);
       if ((pt[pt_no (page)] & flags) != flags
           || pagedir_get_page (pd, page) == NULL)
         return false;
+#endif
       if (chunk >= size)
         return true;
       addr += chunk;
