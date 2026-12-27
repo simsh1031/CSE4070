@@ -1,4 +1,5 @@
 #include "filesys/free-map.h"
+#include "filesys/cache.h"
 #include <bitmap.h>
 #include <debug.h>
 #include "filesys/file.h"
@@ -44,9 +45,14 @@ free_map_allocate (size_t cnt, block_sector_t *sectorp)
 void
 free_map_release (block_sector_t sector, size_t cnt)
 {
+  size_t i;
+
   ASSERT (bitmap_all (free_map, sector, cnt));
+  for (i = 0; i < cnt; i++)
+    cache_invalidate (sector + i);
   bitmap_set_multiple (free_map, sector, cnt, false);
-  bitmap_write (free_map, free_map_file);
+  if (free_map_file != NULL)
+    bitmap_write (free_map, free_map_file);
 }
 
 /* Opens the free map file and reads it from disk. */
@@ -65,6 +71,7 @@ void
 free_map_close (void) 
 {
   file_close (free_map_file);
+  free_map_file = NULL;
 }
 
 /* Creates a new free map file on disk and writes the free map to
@@ -73,11 +80,13 @@ void
 free_map_create (void) 
 {
   /* Create inode. */
-  if (!inode_create (FREE_MAP_SECTOR, bitmap_file_size (free_map)))
+  struct inode *inode = inode_create (FREE_MAP_SECTOR,
+                                      bitmap_file_size (free_map), false);
+  if (inode == NULL)
     PANIC ("free map creation failed");
 
   /* Write bitmap to file. */
-  free_map_file = file_open (inode_open (FREE_MAP_SECTOR));
+  free_map_file = file_open (inode);
   if (free_map_file == NULL)
     PANIC ("can't open free map");
   if (!bitmap_write (free_map, free_map_file))

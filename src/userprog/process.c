@@ -32,6 +32,7 @@ struct child_status
     int refs;
     bool load_success;
     char *cmdline;
+    struct dir *parent_cwd;
     struct semaphore loaded;
     struct semaphore exited;
     struct list_elem elem;
@@ -84,6 +85,7 @@ process_execute (const char *file_name)
   child->refs = 2;
   child->load_success = false;
   child->cmdline = fn_copy;
+  child->parent_cwd = thread_current ()->cwd;
   sema_init (&child->loaded, 0);
   sema_init (&child->exited, 0);
 
@@ -122,7 +124,10 @@ start_process (void *file_name_)
   if_.eflags = FLAG_IF | FLAG_MBS;
   thread_current ()->child_status = child;
   lock_acquire (&filesys_lock);
-  success = load (child->cmdline, &if_.eip, &if_.esp);
+  if (child->parent_cwd != NULL)
+    thread_current ()->cwd = dir_reopen (child->parent_cwd);
+  success = (child->parent_cwd == NULL || thread_current ()->cwd != NULL)
+            && load (child->cmdline, &if_.eip, &if_.esp);
   lock_release (&filesys_lock);
   // 종료 메시지에는 길이가 제한된 thread 이름 대신 전체 파일명을 씀
   strtok_r (child->cmdline, " ", &save_ptr);
@@ -185,6 +190,8 @@ process_exit (void)
   vm_space_destroy ();
 #endif
   lock_acquire (&filesys_lock);
+  dir_close (cur->cwd);
+  cur->cwd = NULL;
   file_close (cur->executable_file);
   cur->executable_file = NULL;
   lock_release (&filesys_lock);

@@ -8,6 +8,7 @@
 #include "filesys/directory.h"
 #include "filesys/file.h"
 #include "filesys/filesys.h"
+#include "filesys/inode.h"
 #include "threads/interrupt.h"
 #include "threads/malloc.h"
 #include "threads/synch.h"
@@ -31,10 +32,12 @@ struct fd_entry
   {
     int fd;
     struct file *file;
+    struct dir *dir;
     struct list_elem elem;
   };
 
 static struct fd_entry *find_fd (int fd);
+static int open_fd (const char *);
 static void close_file (struct fd_entry *entry);
 
 void
@@ -51,10 +54,10 @@ syscall_handler (struct intr_frame *f)
   uint32_t args[4];
   size_t argc;
   uintptr_t esp = (uintptr_t) f->esp;
-  struct thread *cur = thread_current ();
   struct fd_entry *entry;
 
 #ifdef VM
+  struct thread *cur = thread_current ();
   cur->user_esp = f->esp;
 #endif
   if (!check_buffer (f->esp, sizeof number, false))
@@ -75,9 +78,14 @@ syscall_handler (struct intr_frame *f)
     case SYS_CLOSE:
     case SYS_FILESIZE:
     case SYS_TELL:
+    case SYS_CHDIR:
+    case SYS_MKDIR:
+    case SYS_ISDIR:
+    case SYS_INUMBER:
       argc = 1;
       break;
     case SYS_CREATE:
+    case SYS_READDIR:
     case SYS_SEEK:
 #ifdef VM
     case SYS_MMAP:
@@ -108,52 +116,76 @@ syscall_handler (struct intr_frame *f)
 #ifdef VM
     case SYS_MMAP:
       entry = find_fd ((int) args[0]);
-      f->eax = entry == NULL ? -1 : vm_mmap (entry->file, (void *) args[1]);
+      f->eax = entry == NULL || entry->dir != NULL
+               ? -1 : vm_mmap (entry->file, (void *) args[1]);
       break;
 #endif
     case SYS_CREATE:
     case SYS_REMOVE:
     case SYS_OPEN:
+    case SYS_CHDIR:
+    case SYS_MKDIR:
       {
         const char *user_name = (const char *) args[0];
-        char name[NAME_MAX + 1];
+        char *name;
+        size_t length;
 
         if (!check_string (user_name))
           goto invalid;
         f->eax = number == SYS_OPEN ? -1 : 0;
-        if (strlen (user_name) > NAME_MAX)
+        if (number == SYS_CREATE && args[1] > INT_MAX)
           break;
-        strlcpy (name, user_name, sizeof name);
+        length = strlen (user_name) + 1;
+        name = malloc (length);
+        if (name == NULL)
+          break;
+        strlcpy (name, user_name, length);
+        lock_acquire (&filesys_lock);
         if (number == SYS_OPEN)
-          {
-            if (cur->next_fd == INT_MAX)
-              break;
-            entry = malloc (sizeof *entry);
-            if (entry == NULL)
-              break;
-            lock_acquire (&filesys_lock);
-            entry->file = filesys_open (name);
-            lock_release (&filesys_lock);
-            if (entry->file == NULL)
-              {
-                free (entry);
-                break;
-              }
-            entry->fd = cur->next_fd++;
-            list_push_back (&cur->open_files, &entry->elem);
-            f->eax = entry->fd;
-          }
+          f->eax = open_fd (name);
+        else if (number == SYS_CREATE)
+          f->eax = filesys_create (name, args[1]);
+        else if (number == SYS_MKDIR)
+          f->eax = filesys_mkdir (name);
+        else if (number == SYS_CHDIR)
+          f->eax = filesys_chdir (name);
         else
-          {
-            if (number == SYS_CREATE && args[1] > INT_MAX)
-              break;
-            lock_acquire (&filesys_lock);
-            f->eax = number == SYS_CREATE
-                     ? filesys_create (name, args[1]) : filesys_remove (name);
-            lock_release (&filesys_lock);
-          }
+          f->eax = filesys_remove (name);
+        lock_release (&filesys_lock);
+        free (name);
         break;
       }
+    case SYS_READDIR:
+      {
+        char name[NAME_MAX + 1];
+        if (!check_buffer ((void *) args[1], sizeof name, true))
+          goto invalid;
+        entry = find_fd ((int) args[0]);
+        f->eax = false;
+        if (entry == NULL || entry->dir == NULL)
+          break;
+        lock_acquire (&filesys_lock);
+        f->eax = dir_readdir (entry->dir, name);
+        lock_release (&filesys_lock);
+        if (f->eax)
+          strlcpy ((char *) args[1], name, sizeof name);
+        break;
+      }
+    case SYS_ISDIR:
+      entry = find_fd ((int) args[0]);
+      f->eax = entry != NULL && entry->dir != NULL;
+      break;
+    case SYS_INUMBER:
+      entry = find_fd ((int) args[0]);
+      f->eax = -1;
+      if (entry != NULL)
+        {
+          struct inode *inode = entry->dir != NULL
+                                ? dir_get_inode (entry->dir)
+                                : file_get_inode (entry->file);
+          f->eax = inode_get_inumber (inode);
+        }
+      break;
     case SYS_CLOSE:
       entry = find_fd ((int) args[0]);
       if (entry != NULL)
@@ -164,7 +196,7 @@ syscall_handler (struct intr_frame *f)
     case SYS_TELL:
       entry = find_fd ((int) args[0]);
       f->eax = -1;
-      if (entry == NULL)
+      if (entry == NULL || entry->dir != NULL)
         break;
       if (number == SYS_SEEK && args[1] > INT_MAX)
         goto invalid;
@@ -228,7 +260,7 @@ syscall_handler (struct intr_frame *f)
         {
           entry = find_fd ((int) args[0]);
           f->eax = -1;
-          if (entry == NULL || args[2] > INT_MAX)
+          if (entry == NULL || entry->dir != NULL || args[2] > INT_MAX)
             break;
 #ifdef VM
           f->eax = syscall_io (entry->file, (void *) args[1], args[2],
@@ -313,13 +345,43 @@ find_fd (int fd)
   return NULL;
 }
 
+static int
+open_fd (const char *name)
+{
+  struct thread *cur = thread_current ();
+  struct fd_entry *entry;
+  struct inode *inode;
+
+  if (cur->next_fd == INT_MAX)
+    return -1;
+  entry = calloc (1, sizeof *entry);
+  if (entry == NULL)
+    return -1;
+  inode = filesys_open_inode (name);
+  if (inode != NULL && inode_is_dir (inode))
+    entry->dir = dir_open (inode);
+  else if (inode != NULL)
+    entry->file = file_open (inode);
+  if (entry->file == NULL && entry->dir == NULL)
+    {
+      free (entry);
+      return -1;
+    }
+  entry->fd = cur->next_fd++;
+  list_push_back (&cur->open_files, &entry->elem);
+  return entry->fd;
+}
+
 // 호출자는 FS lock을 보유하지 않음
 static void
 close_file (struct fd_entry *entry)
 {
   list_remove (&entry->elem);
   lock_acquire (&filesys_lock);
-  file_close (entry->file);
+  if (entry->dir != NULL)
+    dir_close (entry->dir);
+  else
+    file_close (entry->file);
   lock_release (&filesys_lock);
   free (entry);
 }

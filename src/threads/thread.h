@@ -109,6 +109,7 @@ struct thread
     struct list open_files;
     int next_fd;
     struct file *executable_file;
+    struct dir *cwd;
 #endif
 #ifdef VM
     struct vm_space *vm;
